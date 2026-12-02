@@ -4,270 +4,415 @@ import * as fs from 'fs';
 import * as crypto from 'crypto';
 import { ChatHandler } from './ChatHandler';
 import { ContextManager } from '../context/ContextManager';
-import { ChatMessage, ChatSession, WebviewMessage } from '../types';
+import { ChatSession, ExtensionMessage, WebviewMessage } from '../types';
 import { MarkdownExporter } from '../markdown/MarkdownExporter';
-import { PendingExport, PendingExports } from './PendingExports';
+import { DecisionDraft, NoteRef, PublicationJob, PublicationQueue, VaultCollection, VaultHealth } from '../decisionContracts';
+import { parseReviewedDecision } from '../context/reviewedDecisionParsing';
+import { readVaultIdentity } from '../context/VaultIdentity';
+const MAX_DRAFT_BYTES = 64 * 1024;
 
-const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
-const EXPORT_DEBOUNCE_MS = 2 * 60 * 1000;
-// Legacy global recovery data is deliberately retained: its original vault is unknown.
-export const PENDING_SESSION_KEY = 'contextSync.pendingSession';
+export interface ChatPanelDependencies {
+  publicationQueue: PublicationQueue;
+  resolveVault: () => VaultCollection | undefined | Promise<VaultCollection | undefined>;
+  scopeKey: () => string | Promise<string>;
+  resolveVaultById?: (id: string) => VaultCollection | undefined | Promise<VaultCollection | undefined>;
+  getEligibleVaultById?: (id: string) => VaultCollection | undefined | Promise<VaultCollection | undefined>;
+  getScopeLabel?: () => string | undefined | Promise<string | undefined>;
+  getContextFiles?: () => string[] | Promise<string[]>;
+  chatHandler?: ChatHandler;
+  getVaultHealth?: () => readonly VaultHealth[];
+  getDecisionIssues?: () => number;
+  openDecisionHistory?: () => Promise<void>;
+  openNote?: (ref: NoteRef, filename: string) => Promise<void>;
+}
+
+interface ActiveDraft {
+  draft: DecisionDraft;
+  vaultIdentity: string;
+  reauthorize?: boolean;
+  recoveryVault?: VaultCollection;
+  onApproved?: () => Promise<void>;
+}
 
 export class ChatPanel {
   public static currentPanel: ChatPanel | undefined;
-  private static _closing = new Set<Promise<void>>();
-  private static _exports: Promise<void> = Promise.resolve();
   private readonly _handler: ChatHandler;
   private readonly _exporter: MarkdownExporter;
   private _session: ChatSession;
-  private _destination: string;
+  private _sessionScope?: string;
   private _privacyMode = false;
-  private _inactivityTimer?: NodeJS.Timeout;
-  private _exportTimer?: NodeJS.Timeout;
   private _activeRequest?: vscode.CancellationTokenSource;
-  private _disposables: vscode.Disposable[] = [];
+  private _draftRequest?: vscode.CancellationTokenSource;
+  private _selectingVault = false;
+  private _draft?: ActiveDraft;
+  private _publishing = false;
+  private readonly _disposables: vscode.Disposable[] = [];
   private _disposed = false;
 
-  public static createOrShow(extensionUri: vscode.Uri, manager: ContextManager, pending: PendingExports, secrets: vscode.SecretStorage) {
+  public static createOrShow(extensionUri: vscode.Uri, manager: ContextManager, secrets: vscode.SecretStorage, dependencies: ChatPanelDependencies) {
     const column = vscode.window.activeTextEditor ? vscode.ViewColumn.Beside : vscode.ViewColumn.One;
-    if (this.currentPanel) { this.currentPanel._panel.reveal(column); return; }
+    if (this.currentPanel) {
+      this.currentPanel._panel.reveal(column);
+      return;
+    }
     const panel = vscode.window.createWebviewPanel('contextSyncChat', 'ContextSync Chat', column, {
-      enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'src', 'webview')], retainContextWhenHidden: true,
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'src', 'webview')],
+      retainContextWhenHidden: true,
     });
-    this.currentPanel = new ChatPanel(panel, extensionUri, manager, pending, secrets);
+    this.currentPanel = new ChatPanel(panel, extensionUri, manager, secrets, dependencies);
   }
 
-  public static revive(panel: vscode.WebviewPanel, extensionUri: vscode.Uri, manager: ContextManager, pending: PendingExports, secrets: vscode.SecretStorage) {
+  public static revive(panel: vscode.WebviewPanel, extensionUri: vscode.Uri, manager: ContextManager, secrets: vscode.SecretStorage, dependencies: ChatPanelDependencies) {
     panel.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'src', 'webview')] };
-    this.currentPanel = new ChatPanel(panel, extensionUri, manager, pending, secrets, false);
+    this.currentPanel = new ChatPanel(panel, extensionUri, manager, secrets, dependencies, false);
   }
 
-  public static notifyContextUpdated(manager: ContextManager) {
-    this.currentPanel?._postMessage({ type: 'syncStatus', status: 'Synced', fileCount: manager.fileCount, fileNames: manager.getLoadedFileNames() });
+  public static notifyContextUpdated(manager: ContextManager): void {
+    void this.currentPanel?._sendContextFiles(manager).catch(err => console.error('ContextSync: context status failed', err));
   }
 
-  public static async flushExports(): Promise<void> {
-    await Promise.all(this._closing);
-    await this._exports;
-  }
-  public static queueExport(run: () => Promise<void>): Promise<void> {
-    const work = this._exports.then(run);
-    this._exports = work.catch(err => console.error('ContextSync: export failed', err));
-    return work;
+  public static async onScopeChanged(): Promise<void> {
+    const panel = this.currentPanel;
+    if (panel) await panel._refreshScope();
   }
 
-  private constructor(private readonly _panel: vscode.WebviewPanel, extensionUri: vscode.Uri, manager: ContextManager, private readonly _pending: PendingExports, secrets: vscode.SecretStorage, private readonly _allowModelSelection = true) {
-    this._handler = new ChatHandler(manager, secrets);
+  private constructor(
+    private readonly _panel: vscode.WebviewPanel,
+    extensionUri: vscode.Uri,
+    manager: ContextManager,
+    secrets: vscode.SecretStorage,
+    private readonly _dependencies: ChatPanelDependencies,
+    private readonly _allowModelSelection = true,
+  ) {
+    this._handler = _dependencies.chatHandler ?? new ChatHandler(manager, secrets);
     this._exporter = new MarkdownExporter(manager, secrets);
     this._session = this._createNewSession();
-    this._destination = this._configuredFolder();
     this._panel.webview.html = this._getHtml(extensionUri);
     this._panel.webview.onDidReceiveMessage((msg: WebviewMessage) => this._handleWebviewMessage(msg), null, this._disposables);
     this._panel.onDidDispose(() => this._dispose(), null, this._disposables);
   }
 
-  private _configuredFolder(): string {
-    const folder = vscode.workspace.getConfiguration('contextSync').get<string>('syncFolder') ?? '';
-    return folder ? path.resolve(folder) : '';
+  private async _sendContextFiles(manager: ContextManager): Promise<void> {
+    const scope = await this._dependencies.scopeKey();
+    const label = await this._dependencies.getScopeLabel?.();
+    const fileNames = this._dependencies.getContextFiles
+      ? await this._dependencies.getContextFiles()
+      : manager.getLoadedFileNames();
+    if (scope !== await this._dependencies.scopeKey()) return;
+    const vaults = this._dependencies.getVaultHealth?.();
+    const status = vaults?.some(vault => vault.status === 'unavailable') ? 'Vault unavailable'
+      : vaults && !vaults.length ? 'No vault selected' : 'Indexed locally';
+    this._postMessage({ type: 'syncStatus', status, fileCount: fileNames.length, fileNames, vaults });
+    this._postMessage({ type: 'scopeLabel', label });
+    this._postMessage({ type: 'decisionIssues', count: this._dependencies.getDecisionIssues?.() ?? 0 });
   }
 
-  private async _handleWebviewMessage(message: WebviewMessage) {
+  private async _handleWebviewMessage(message: WebviewMessage): Promise<void> {
     try {
       if (!message || typeof message !== 'object' || this._disposed) return;
-      if (message.type === 'sendMessage') {
-        if (typeof message.content === 'string' && message.content.trim()) await this._handleUserMessage(message.content);
-      } else if (message.type === 'newSession') await this._startNewSession();
-      else if (message.type === 'forceSave') await this._forceSave();
-      else if (message.type === 'setPrivacy') {
-        if (this._privacyMode !== (message.enabled === true)) await this._startNewSession(message.enabled === true);
-      } else if (message.type === 'setModel') {
-        if (typeof message.modelId === 'string') this._session.selectedModel = message.modelId;
-      } else if (message.type === 'restoreSession') this._restoreSession(message.messages, message.sessionId, message.destination);
-      else if (message.type === 'requestModels') await this._sendModelList(true);
-      else if (message.type === 'ready') {
-        ChatPanel.notifyContextUpdated(this._handler.contextManager);
-        this._postMessage({ type: 'sessionInfo', id: this._session.id, destination: this._destination });
-        this._validateConfig();
-        await this._sendModelList();
+      switch (message.type) {
+        case 'sendMessage':
+          if (typeof message.content === 'string' && message.content.trim()) await this._handleUserMessage(message.content);
+          break;
+        case 'openDecisionHistory':
+          await this._dependencies.openDecisionHistory?.();
+          break;
+        case 'openNote':
+          if (typeof message.ref?.collectionId === 'string' && typeof message.ref.noteId === 'string' && typeof message.filename === 'string') {
+            await this._dependencies.openNote?.(message.ref, message.filename);
+          }
+          break;
+        case 'newSession':
+          this._startNewSession();
+          break;
+        case 'setPrivacy':
+          if (this._privacyMode !== (message.enabled === true)) this._startNewSession(message.enabled === true);
+          break;
+        case 'setModel':
+          if (typeof message.modelId === 'string') this._session.selectedModel = message.modelId;
+          break;
+        case 'requestModels':
+          await this._sendModelList(true);
+          break;
+        case 'createDraft':
+          await this._createDraft();
+          break;
+        case 'discardDraft':
+          if (!this._publishing && message.draftId === this._draft?.draft.draftId) this._clearDraft();
+          break;
+        case 'publishDraft':
+          await this._publishDraft(message.draftId, message.markdown);
+          break;
+        case 'ready':
+          await this._refreshScope();
+          this._restoreSession(message);
+          this._sendSessionInfo();
+          ChatPanel.notifyContextUpdated(this._handler.contextManager);
+          if (this._draft) this._postMessage({ type: 'draftReady', draft: this._draft.draft });
+          await this._sendModelList();
+          break;
       }
-    } catch (err) { this._postMessage({ type: 'error', message: String(err) }); }
+    } catch (err) {
+      this._postMessage({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+    }
   }
 
-  private async _sendModelList(allowSelection = this._allowModelSelection) {
+  private async _refreshScope(): Promise<string> {
+    const scope = await this._dependencies.scopeKey();
+    if (this._disposed) return scope;
+    const previous = this._sessionScope;
+    this._sessionScope = scope;
+    if (previous !== undefined && previous !== scope) {
+      this._postMessage({ type: 'syncStatus', status: 'Loading context', fileCount: 0, fileNames: [] });
+      this._startNewSession();
+      ChatPanel.notifyContextUpdated(this._handler.contextManager);
+    }
+    return scope;
+  }
+
+  private async _sendModelList(allowSelection = this._allowModelSelection): Promise<void> {
     this._postMessage({ type: 'modelList', models: await this._handler.getAvailableModels(allowSelection) });
   }
 
-  private async _handleUserMessage(content: string) {
-    if (this._activeRequest || this._disposed) return;
-    this._destination = this._pending.destinationFor(this._session.id) || this._destination;
-    if (!this._destination) this._destination = this._configuredFolder();
-    if (this._destination !== this._configuredFolder()) await this._startNewSession();
-    if (this._activeRequest || this._disposed) return;
+  private async _handleUserMessage(content: string): Promise<void> {
     const session = this._session;
-    const privateTurn = this._privacyMode;
+    const scope = await this._refreshScope();
+    if (this._activeRequest || this._draftRequest || this._disposed || this._session !== session) return;
     const request = new vscode.CancellationTokenSource();
     this._activeRequest = request;
-    const user: ChatMessage = { role: 'user', content, timestamp: new Date().toISOString(), private: privateTurn };
+    const user = { role: 'user' as const, content, timestamp: new Date().toISOString(), private: this._privacyMode };
     session.messages.push(user);
     this._postMessage({ type: 'addMessage', message: user });
     this._postMessage({ type: 'setLoading', loading: true });
-    this._resetInactivityTimer();
     try {
-      await this._stashPendingSession();
+      const reply = await this._handler.sendMessage(session, request.token, scope);
       if (request.token.isCancellationRequested || this._session !== session || this._disposed) return;
-      const reply = await this._handler.sendMessage(session, request.token);
-      if (request.token.isCancellationRequested || this._session !== session || this._disposed) return;
-      const assistant: ChatMessage = { role: 'assistant', content: reply, timestamp: new Date().toISOString(), private: privateTurn };
+      if (scope !== await this._refreshScope() || this._session !== session || this._disposed) return;
+      const assistant = { role: 'assistant' as const, content: reply.content, timestamp: new Date().toISOString(), private: user.private,
+        knowledgeRevision: reply.revision, sources: reply.sources };
       session.messages.push(assistant);
       this._postMessage({ type: 'addMessage', message: assistant });
-      await this._stashPendingSession();
-      if (!privateTurn && this._session === session && !this._disposed) this._scheduleExport();
     } catch (err) {
-      if (!(err instanceof vscode.CancellationError) && !request.token.isCancellationRequested && this._session === session && !this._disposed) {
-        this._postMessage({ type: 'error', message: String(err) });
-      }
+      if (!(err instanceof vscode.CancellationError) && !request.token.isCancellationRequested && this._session === session && !this._disposed) throw err;
     } finally {
       request.dispose();
       if (this._activeRequest === request) {
         this._activeRequest = undefined;
-        if (!this._disposed) this._resetInactivityTimer();
         this._postMessage({ type: 'setLoading', loading: false });
       }
     }
   }
 
-  private _restoreSession(messages: ChatMessage[], sessionId?: string, destination?: string) {
-    if (!Array.isArray(messages) || this._session.messages.length || typeof sessionId !== 'string') return;
-    const entry = this._pending.get(sessionId);
-    // Durable state is authoritative. Webview state alone cannot reassign an old session to a new vault.
-    if (entry && entry.destination === this._destination && entry.session.username === this._session.username) {
-      this._session = entry.session;
-    } else if (!entry && destination === this._destination) {
-      const valid = messages.filter(m => m && !m.private && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && typeof m.timestamp === 'string');
-      this._session.messages = valid.map(m => ({ role: m.role, content: m.content, timestamp: m.timestamp }));
-      // A webview snapshot proves availability, not successful export. Retain it for retry.
-      this._session.exportedMessageCount = 0;
-    } else this._postMessage({ type: 'sessionReset' });
+  private _restoreSession(message: Extract<WebviewMessage, { type: 'ready' }>): void {
+    if (this._session.messages.length || !Array.isArray(message.messages) || !message.messages.length) return;
+    const validId = typeof message.sessionId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(message.sessionId);
+    if (!validId || this._privacyMode || message.scope !== this._sessionScope) {
+      this._postMessage({ type: 'sessionReset' });
+      return;
+    }
+    const messages = message.messages.slice(-50).filter(msg => msg && !msg.private &&
+      (msg.role === 'user' || msg.role === 'assistant') && typeof msg.content === 'string' && typeof msg.timestamp === 'string');
+    this._session.id = message.sessionId!;
+    this._session.messages = messages.map(({ role, content, timestamp, knowledgeRevision, sources }) => ({
+      role, content, timestamp,
+      knowledgeRevision: typeof knowledgeRevision === 'string' && /^[a-f0-9]{64}$/.test(knowledgeRevision) ? knowledgeRevision : undefined,
+      sources: Array.isArray(sources) ? sources.slice(0, 50).filter(source => source &&
+        typeof source.ref?.collectionId === 'string' && typeof source.ref.noteId === 'string' &&
+        typeof source.filename === 'string' && typeof source.topic === 'string' &&
+        (source.kind === 'legacy' || source.kind === 'reviewed')) : undefined,
+    }));
+    this._postMessage({ type: 'sessionRestored', messages: this._session.messages });
   }
 
-  private _stashPendingSession(): Promise<void> {
-    this._destination = this._pending.destinationFor(this._session.id) || this._destination || this._configuredFolder();
-    return this._pending.put(this._session, this._destination);
-  }
-
-  private _scheduleExport() {
-    if (this._exportTimer) clearTimeout(this._exportTimer);
-    this._exportTimer = setTimeout(() => { this._exportTimer = undefined; void this._exportSession(); }, EXPORT_DEBOUNCE_MS);
-  }
-
-  private _exportSession(force = false): Promise<void> {
-    if (this._activeRequest && !this._activeRequest.token.isCancellationRequested) return ChatPanel._exports;
-    if (this._exportTimer) clearTimeout(this._exportTimer);
-    this._exportTimer = undefined;
-    const entry = this._pending.get(this._session.id);
-    if (!entry || entry.session.messages.length < 2 || !this._destination) return ChatPanel._exports;
-    return this._enqueueExport(entry, force);
-  }
-
-  private _enqueueExport(entry: PendingExport, force: boolean): Promise<void> {
-    const run = async () => {
-      const current = this._pending.get(entry.session.id);
-      if (!current || !entry.destination) return;
-      // Preserve progress acknowledged by an earlier serialized export.
-      entry.session.exportedMessageCount = Math.max(entry.session.exportedMessageCount ?? 0, current.session.exportedMessageCount ?? 0);
-      const file = await this._exporter.exportSession(entry.session, entry.destination, force, !force);
-      if (file) {
-        await this._pending.acknowledge(entry.session.id, entry.revision);
-        if (this._session.id === entry.session.id) this._session.exportedMessageCount = entry.revision;
-        this._postMessage({ type: 'syncStatus', status: 'Saved', fileCount: this._handler.contextManager.fileCount, fileNames: this._handler.contextManager.getLoadedFileNames() });
-      } else if (force) throw new Error('No export was produced. The conversation remains queued.');
-      else this._postMessage({ type: 'qualityGateRejected' });
-    };
-    const work = ChatPanel.queueExport(run);
-    return work.catch(err => {
-      console.error('ContextSync: export failed', err);
-      this._postMessage({ type: 'error', message: `Export failed; conversation retained for retry: ${String(err)}` });
-    });
-  }
-
-  public async flushPendingExport(): Promise<void> {
-    await this._stashPendingSession();
-    await this._exportSession();
-    await this._pending.flush();
-  }
-
-  private async _startNewSession(privacy = this._privacyMode) {
-    const old = this._session;
-    const destination = this._destination;
+  private _startNewSession(privacy = this._privacyMode): void {
+    const selectedModel = this._session.selectedModel;
     this._activeRequest?.cancel();
     this._activeRequest = undefined;
-    if (this._exportTimer) clearTimeout(this._exportTimer);
-    this._exportTimer = undefined;
+    this._draftRequest?.cancel();
+    this._draftRequest = undefined;
+    this._clearDraft();
     this._privacyMode = privacy;
     this._session = this._createNewSession();
-    this._session.selectedModel = old.selectedModel;
-    this._destination = this._configuredFolder();
+    this._session.selectedModel = selectedModel;
     this._postMessage({ type: 'setLoading', loading: false });
+    this._postMessage({ type: 'draftBusy', busy: false });
     this._postMessage({ type: 'sessionReset' });
-    this._postMessage({ type: 'sessionInfo', id: this._session.id, destination: this._destination });
-    this._resetInactivityTimer();
-    await this._pending.put(old, destination);
-    const entry = this._pending.get(old.id);
-    if (entry && entry.session.messages.length >= 2) void this._enqueueExport(entry, false);
+    this._sendSessionInfo();
   }
 
-  private async _forceSave() {
-    if (this._privacyMode) throw new Error('Turn privacy mode off before saving.');
-    if (this._activeRequest && !this._activeRequest.token.isCancellationRequested) throw new Error('Wait for the current reply before saving.');
-    const session = this._session;
-    await this._stashPendingSession();
-    if (this._session !== session || this._privacyMode || this._disposed) return;
-    if (!this._destination) throw new Error('No sync folder configured. The conversation is retained for recovery.');
-    if (this._session.messages.filter(m => !m.private).length < 2) throw new Error('Nothing to save yet.');
-    await this._exportSession(true);
+  private _sendSessionInfo(): void {
+    this._postMessage({ type: 'sessionInfo', id: this._session.id, scope: this._sessionScope });
   }
 
-  private _resetInactivityTimer() {
-    if (this._inactivityTimer) clearTimeout(this._inactivityTimer);
-    this._inactivityTimer = setTimeout(() => {
-      if (this._disposed || this._activeRequest) return;
-      void this._startNewSession().catch(err => console.error('ContextSync: session reset failed', err));
-    }, INACTIVITY_TIMEOUT_MS);
+  private async _createDraft(): Promise<void> {
+    if (this._privacyMode) throw new Error('Private sessions cannot create decision drafts.');
+    if (this._selectingVault || this._draftRequest || this._publishing) return;
+    this._selectingVault = true;
+    this._postMessage({ type: 'draftBusy', busy: true });
+    try {
+      const session = this._session;
+      const scope = await this._refreshScope();
+      if (this._session !== session) return;
+      const vault = await this._dependencies.resolveVault();
+      if (!vault || scope !== await this._refreshScope() || this._session !== session) return;
+      await this._generateDraft(session, vault, crypto.randomUUID());
+    } finally {
+      this._selectingVault = false;
+      this._postMessage({ type: 'draftBusy', busy: false });
+    }
   }
 
-  private _validateConfig() {
-    const warnings: string[] = [];
-    const config = vscode.workspace.getConfiguration('contextSync');
-    if (!config.get<string>('username')) warnings.push('contextSync.username is not set.');
-    if (!config.get<string>('syncFolder')) warnings.push('contextSync.syncFolder is not set.');
-    if (this._pending.list().length) warnings.push('Unsaved conversations can be retried with ContextSync: Recover Pending Exports.');
-    if (warnings.length) this._postMessage({ type: 'configWarning', warnings });
+  public async reviewConversation(session: ChatSession, vault: VaultCollection, onApproved?: () => Promise<void>, retainedJobId: string = crypto.randomUUID()): Promise<void> {
+    await this._refreshScope();
+    await this._generateDraft(session, vault, retainedJobId, { recoveryVault: vault, onApproved });
   }
 
-  private _postMessage(message: object) { if (!this._disposed) void this._panel.webview.postMessage(message); }
+  public async reviewPublication(job: PublicationJob, vault: VaultCollection): Promise<void> {
+    const scope = await this._refreshScope();
+    const verifiedVault = await readVaultIdentity(vault.folderPath);
+    if (scope !== await this._refreshScope() || this._disposed || this._privacyMode) return;
+    if (this._draft || this._draftRequest || this._publishing || this._selectingVault) {
+      throw new Error('Finish or discard the open draft before reviewing a queued publication.');
+    }
+    const { approval } = job;
+    const markdown = approval.approvedMarkdown;
+    if (job.state.status === 'published' || !markdown || approval.note.collectionId !== vault.id) {
+      throw new Error('The queued note is no longer available for review.');
+    }
+    const note = parseReviewedDecision(markdown, vault);
+    if (!note || note.ref.noteId !== approval.note.noteId) throw new Error('The approved note could not be opened for review.');
+    const draft: DecisionDraft = {
+      draftId: approval.jobId, note, markdown, canonicalVaultPath: verifiedVault.canonicalPath,
+      destination: { ...approval.destination, vaultPath: vault.folderPath },
+    };
+    this._draft = { draft, vaultIdentity: verifiedVault.identity, recoveryVault: vault, reauthorize: true };
+    this._postMessage({ type: 'draftReady', draft });
+  }
+
+  private async _generateDraft(
+    session: ChatSession,
+    vault: VaultCollection,
+    noteId: string,
+    recovery?: Pick<ActiveDraft, 'recoveryVault' | 'onApproved'>,
+  ): Promise<void> {
+    if (this._disposed) return;
+    if (this._privacyMode) throw new Error('Private sessions cannot create decision drafts.');
+    if (this._activeRequest) throw new Error('Wait for the current reply before creating a draft.');
+    if (this._draftRequest || this._publishing) return;
+    if (this._draft) throw new Error('Publish or discard the open draft before creating another.');
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(noteId) || !path.isAbsolute(vault.folderPath)) throw new Error('Invalid draft identity or vault.');
+    const request = new vscode.CancellationTokenSource();
+    this._draftRequest = request;
+    const scope = this._sessionScope;
+    this._postMessage({ type: 'draftBusy', busy: true });
+    try {
+      const verifiedVault = await readVaultIdentity(vault.folderPath);
+      const snapshot = structuredClone(session);
+      if (!snapshot.selectedModel) {
+        snapshot.selectedModel = this._session.selectedModel ?? (await this._handler.getAvailableModels())[0]?.id;
+        if (!snapshot.selectedModel) throw new Error('Choose a language model before creating a draft.');
+      }
+      if (request.token.isCancellationRequested) return;
+      const generated = await this._exporter.draftDecision(snapshot, vault, noteId, request.token);
+      const draft = { ...generated, canonicalVaultPath: verifiedVault.canonicalPath };
+      if (request.token.isCancellationRequested || this._disposed || scope !== await this._refreshScope() || this._draftRequest !== request) return;
+      this._draft = { draft, vaultIdentity: verifiedVault.identity, ...recovery };
+      this._postMessage({ type: 'draftReady', draft });
+    } catch (err) {
+      if (!(err instanceof vscode.CancellationError) && !request.token.isCancellationRequested && !this._disposed) throw err;
+    } finally {
+      request.dispose();
+      if (this._draftRequest === request) {
+        this._draftRequest = undefined;
+        this._postMessage({ type: 'draftBusy', busy: false });
+      }
+    }
+  }
+
+  private async _publishDraft(draftId: string, markdown: string): Promise<void> {
+    if (this._publishing || this._privacyMode || this._disposed) return;
+    const current = this._draft;
+    if (!current || current.draft.draftId !== draftId) return;
+    this._publishing = true;
+    this._postMessage({ type: 'draftBusy', busy: true });
+    try {
+      await this._refreshScope();
+      if (this._draft !== current || this._privacyMode || this._disposed) return;
+      const { draft, recoveryVault } = current;
+      const scope = this._sessionScope;
+      const vault = recoveryVault
+        ? await (this._dependencies.resolveVaultById ? this._dependencies.resolveVaultById(recoveryVault.id) : recoveryVault)
+        : await (this._dependencies.getEligibleVaultById
+          ? this._dependencies.getEligibleVaultById(draft.destination.collectionId)
+          : this._dependencies.resolveVault());
+      if (scope !== await this._refreshScope() || this._draft !== current || this._privacyMode || this._disposed) return;
+      if (!vault || vault.id !== draft.destination.collectionId || vault.folderPath !== draft.destination.vaultPath) {
+        this._clearDraft();
+        throw new Error('The vault destination changed. Create and review a new draft before publishing.');
+      }
+      const verifiedVault = await readVaultIdentity(vault.folderPath);
+      if (this._draft !== current || this._privacyMode || this._disposed) return;
+      if (verifiedVault.identity !== current.vaultIdentity) {
+        this._clearDraft();
+        throw new Error('The vault directory changed. Create and review a new draft before publishing.');
+      }
+      if (typeof markdown !== 'string' || Buffer.byteLength(markdown, 'utf8') > MAX_DRAFT_BYTES) throw new Error('The draft exceeds the 64 KiB limit.');
+      const parsed = parseReviewedDecision(markdown, vault);
+      if (!parsed || parsed.ref.noteId !== draft.note.ref.noteId || parsed.author !== draft.note.author || parsed.createdAt !== draft.note.createdAt) {
+        throw new Error('Keep the reviewed note ID, author, creation time, and valid Markdown format.');
+      }
+      const approval = {
+        jobId: draft.draftId,
+        note: parsed.ref,
+        destination: draft.destination,
+        approvedAt: new Date().toISOString(),
+        approvedMarkdown: markdown,
+        vaultIdentity: verifiedVault.identity,
+      };
+      const queue = this._dependencies.publicationQueue;
+      const job = await (current.reauthorize ? queue.reauthorize(approval) : queue.enqueue(approval));
+      if (this._draft === current) this._clearDraft();
+      this._postMessage({ type: 'publicationStatus', state: job.state });
+      await current.onApproved?.();
+    } finally {
+      this._publishing = false;
+      this._postMessage({ type: 'draftBusy', busy: false });
+    }
+  }
+
+  private _clearDraft(): void {
+    this._draft = undefined;
+    this._postMessage({ type: 'draftCleared' });
+  }
+
+  private _postMessage(message: ExtensionMessage): void {
+    if (!this._disposed) void this._panel.webview.postMessage(message);
+  }
+
   private _createNewSession(): ChatSession {
     const raw = vscode.workspace.getConfiguration('contextSync').get<string>('username') || 'user';
-    const username = raw.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 32);
+    const username = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
     const date = new Date().toISOString();
     return { id: `${username}_${date.split('T')[0]}_${crypto.randomBytes(8).toString('hex')}`, username, messages: [], startedAt: date };
   }
+
   private _getHtml(extensionUri: vscode.Uri): string {
     return fs.readFileSync(path.join(extensionUri.fsPath, 'src', 'webview', 'chat.html'), 'utf-8').replace(/{{NONCE}}/g, crypto.randomBytes(16).toString('hex'));
   }
+
   public shutdown(): void {
     this._dispose();
     this._panel.dispose();
   }
 
-  private _dispose() {
+  private _dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
     this._activeRequest?.cancel();
-    if (this._inactivityTimer) clearTimeout(this._inactivityTimer);
-    const closing = this.flushPendingExport().catch(err => console.error('ContextSync: closing export failed', err));
-    ChatPanel._closing.add(closing);
-    void closing.finally(() => ChatPanel._closing.delete(closing));
+    this._draftRequest?.cancel();
+    this._draft = undefined;
     if (ChatPanel.currentPanel === this) ChatPanel.currentPanel = undefined;
-    this._disposables.forEach(d => d.dispose());
+    this._disposables.forEach(disposable => disposable.dispose());
   }
 }

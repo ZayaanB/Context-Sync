@@ -26,7 +26,7 @@ function mergeConsecutiveTurns(turns: ChatTurn[]): ChatTurn[] {
     if (last && last.role === t.role) {
       last.content += `\n\n${t.content}`;
     } else {
-      merged.push({ ...t });
+      merged.push({ role: t.role, content: t.content });
     }
   }
   if (merged.length && merged[0].role !== 'user') {

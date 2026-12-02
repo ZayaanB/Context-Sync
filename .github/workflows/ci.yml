@@ -15,3 +15,5 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm test
+      - name: Package extension
+        run: npm exec --yes --package=@vscode/vsce@4.0.0 -- npm run package -- --out out/context-sync.vsix
