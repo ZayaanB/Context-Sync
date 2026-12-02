@@ -36,41 +36,49 @@ function noteName(name: string): string {
 }
 
 /** Resolve only cached, flat-vault targets. No link can trigger a filesystem read. */
-export function buildContextGraph(files: Iterable<ContextFile>): WeightedGraph {
+export function buildContextGraph<T extends ContextFile>(
+  files: Iterable<T>,
+  identify: (note: T) => string = note => note.filename,
+): WeightedGraph {
   const notes = [...files];
   const linked = notes.filter(note => note.links.length > 0);
   const graph = new Map<string, Map<string, number>>();
   if (!linked.length) return graph;
 
-  const targets = new Map<string, ContextFile | undefined>();
+  const targets = new Map<string, T | undefined>();
+  const qualified = new Map<string, T>();
   for (const note of notes) {
     const key = noteName(note.filename);
+    qualified.set(identify(note), note);
     // Two differently cased extensions can share a stem on a case-sensitive FS.
     targets.set(key, targets.has(key) ? undefined : note);
   }
-  const tags = new Map(notes.map(note => [note.filename, new Set(note.tags)]));
+  const tags = new Map(notes.map(note => [identify(note), new Set(note.tags)]));
   const add = (from: string, to: string, cost: number) => {
     let edges = graph.get(from);
     if (!edges) { edges = new Map(); graph.set(from, edges); }
     edges.set(to, cost);
   };
 
-  for (const note of linked.sort((a, b) => compareNames(a.filename, b.filename))) {
+  for (const note of linked.sort((a, b) => compareNames(identify(a), identify(b)))) {
     // Exports generate at most three links; bound manually edited notes as well.
     for (const link of [...new Set(note.links.slice(0, 64))].sort(compareNames)) {
       const target = link.split('|', 1)[0].split('#', 1)[0].trim();
       if (!target || /[/\\\r\n]/.test(target) || target === '.' || target === '..') continue;
-      const neighbor = targets.get(noteName(target));
-      if (!neighbor || neighbor.filename === note.filename || graph.get(note.filename)?.has(neighbor.filename)) continue;
-      const left = tags.get(note.filename)!;
-      const right = tags.get(neighbor.filename)!;
+      const neighbor = target.includes(':') ? qualified.get(target) : targets.get(noteName(target));
+      if (!neighbor) continue;
+      const from = identify(note);
+      const to = identify(neighbor);
+      if (from === to || graph.get(from)?.has(to)) continue;
+      const left = tags.get(from)!;
+      const right = tags.get(to)!;
       let shared = 0;
       for (const tag of left) if (right.has(tag)) shared++;
       const union = left.size + right.size - shared;
       // Jaccard similarity provides positive, non-uniform costs in [1, 2].
       const cost = 2 - (union ? shared / union : 0);
-      add(note.filename, neighbor.filename, cost);
-      add(neighbor.filename, note.filename, cost); // Obsidian-style backlinks.
+      add(from, to, cost);
+      add(to, from, cost); // Obsidian-style backlinks.
     }
   }
   return graph;

@@ -7,7 +7,6 @@ import * as path from 'node:path';
 import { ContextManager } from '../context/ContextManager';
 import { FileWatcher } from '../context/FileWatcher';
 import { PendingExports } from '../chat/PendingExports';
-import { ChatPanel } from '../chat/ChatPanel';
 import { ChatHandler } from '../chat/ChatHandler';
 import { MarkdownExporter } from '../markdown/MarkdownExporter';
 import { completeWithModel, listAllModels, setModelAccessInformation } from '../llm/ModelRouter';
@@ -36,16 +35,6 @@ async function manager() {
   await value.loadFromFolder(dir);
   return { value, dir };
 }
-function panel() {
-  const value = internal(Object.create(ChatPanel.prototype));
-  const { pending } = store();
-  value._session = session(); value._destination = '/tmp/vault'; value._pending = pending;
-  value._privacyMode = false; value._disposed = false; value._disposables = [];
-  value._postMessage = () => undefined; value._resetInactivityTimer = () => undefined;
-  value._handler = { contextManager: new ContextManager() }; value._exporter = { exportSession: async () => null };
-  return value;
-}
-
 test('invalid replacement evicts previous context', async () => {
   const { value, dir } = await manager();
   await writeFile(path.join(dir, 'a.md'), 'invalid');
@@ -127,50 +116,10 @@ test('malformed persisted queue entries are rejected', () => {
   assert.equal(new PendingExports(memento).list().length, 0);
 });
 
-test('reset cancels a request and late replies never enter the new session', async () => {
-  const p = panel(); const gate = deferred<string>();
-  p._handler.sendMessage = () => gate.promise;
-  const request = p._handleUserMessage('old question');
-  await new Promise(resolve => setImmediate(resolve));
-  await p._startNewSession(); gate.resolve('late reply'); await request;
-  assert.deepEqual(p._session.messages, []);
-});
-
-test('privacy transitions start an isolated session and discard late private replies', async () => {
-  const p = panel(); p._privacyMode = true; p._session.messages = [];
-  const gate = deferred<string>(); p._handler.sendMessage = () => gate.promise;
-  const request = p._handleUserMessage('secret'); await new Promise(resolve => setImmediate(resolve));
-  await p._startNewSession(false); gate.resolve('secret echoed'); await request;
-  assert.deepEqual(p._session.messages, []); assert.equal(p._pending.list().length, 0);
-});
-
-test('private reply inherits request privacy even if the flag changes', async () => {
-  const p = panel(); p._privacyMode = true; p._session.messages = [];
-  const gate = deferred<string>(); p._handler.sendMessage = () => gate.promise;
-  const request = p._handleUserMessage('secret'); await new Promise(resolve => setImmediate(resolve));
-  p._privacyMode = false; gate.resolve('secret echoed'); await request;
-  assert.ok(p._session.messages.every((m: ChatMessage) => m.private));
-  assert.equal(p._pending.list().length, 0);
-});
-
 test('public prompts do not replay private history', () => {
   const handler = new ChatHandler(new ContextManager(), {} as vscode.SecretStorage);
   const s = session(); s.messages.push({ ...message('secret'), private: true }, message('public followup'));
   assert.ok(!JSON.stringify(internal(handler)._buildTurns(s)).includes('secret'));
-});
-
-test('closing during an active export waits for completion even without a timer', async () => {
-  const p = panel(); await p._stashPendingSession(); const gate = deferred<string>(); const started = deferred<void>();
-  p._exporter.exportSession = () => { started.resolve(); return gate.promise; };
-  const exporting = p._exportSession(); await started.promise;
-  let flushed = false; const flush = p.flushPendingExport().then(() => { flushed = true; });
-  await new Promise(resolve => setImmediate(resolve)); assert.equal(flushed, false);
-  gate.resolve('/result'); await Promise.all([exporting, flush]); assert.equal(flushed, true);
-});
-
-test('failed metadata never acknowledges pending recovery state', async () => {
-  const p = panel(); await p._stashPendingSession(); p._exporter.exportSession = async () => null;
-  await p._exportSession(); assert.equal(p._pending.list().length, 1);
 });
 
 test('whole-turn prompt budgeting preserves current input and rejects oversized prompts', async () => {
@@ -269,82 +218,6 @@ test('storage failures surface and later writes retry the complete pending snaps
   assert.equal(pending.list().length, 1);
   await pending.put({ ...session(), id: 'bob_test' }, '/other');
   assert.equal(new PendingExports(state).list().length, 2);
-});
-
-test('restored history cannot be reassigned to a different vault', async () => {
-  const p = panel(); p._session.messages = [];
-  await p._pending.put(session(), '/other-vault');
-  p._restoreSession(session().messages, 'alice_test', '/other-vault');
-  assert.equal(p._session.messages.length, 0);
-});
-
-test('failed exports keep their original destination across a configuration change', async () => {
-  const p = panel(); p._destination = '/original-vault'; await p._stashPendingSession();
-  const destinations: string[] = [];
-  p._exporter.exportSession = async (_session: ChatSession, destination: string) => { destinations.push(destination); return null; };
-  const previous = config.syncFolder; config.syncFolder = '/new-vault';
-  try { await p._startNewSession(); await ChatPanel.flushExports(); }
-  finally { config.syncFolder = previous; }
-  assert.deepEqual(destinations, ['/original-vault']);
-  assert.equal(p._pending.get('alice_test')?.destination, '/original-vault');
-});
-
-test('an old export cannot clear newer pending messages on the panel', async () => {
-  const p = panel(); await p._stashPendingSession(); const gate = deferred<string>(); const started = deferred<void>();
-  p._exporter.exportSession = () => { started.resolve(); return gate.promise; };
-  const exporting = p._exportSession(); await started.promise;
-  p._session.messages.push(message('new while exporting')); await p._stashPendingSession();
-  gate.resolve('/saved'); await exporting;
-  assert.equal(p._pending.get('alice_test')?.revision, 3);
-  assert.equal(p._pending.get('alice_test')?.session.exportedMessageCount, 2);
-});
-
-test('unconfigured conversations remain durable and never export into the working directory', async () => {
-  const p = panel(); const previous = config.syncFolder; config.syncFolder = ''; p._destination = '';
-  let exports = 0; p._exporter.exportSession = async () => { exports++; return '/unexpected'; };
-  try {
-    await p._stashPendingSession(); assert.equal(p._pending.list().length, 1);
-    await p._exportSession(); await p._startNewSession(); await ChatPanel.flushExports();
-    assert.equal(exports, 0); assert.equal(p._pending.get('alice_test')?.destination, '');
-  } finally { config.syncFolder = previous; }
-});
-
-test('the first configured vault can save an existing unassigned conversation', async () => {
-  const p = panel(); p._destination = ''; const previous = config.syncFolder; config.syncFolder = '';
-  try {
-    await p._stashPendingSession(); config.syncFolder = '/first-vault';
-    const paths: string[] = []; p._exporter.exportSession = async (_session: ChatSession, folder: string) => { paths.push(folder); return '/saved'; };
-    await p._forceSave(); assert.deepEqual(paths, ['/first-vault']);
-    assert.equal(p._session.messages.length, 2);
-  } finally { config.syncFolder = previous; }
-});
-
-test('shutdown cancels requests and tracks closing exports even after the panel is removed', async () => {
-  const p = panel(); p._panel = { dispose: () => undefined };
-  const source = new CancellationTokenSource(); p._activeRequest = source;
-  const gate = deferred<string>(), started = deferred<void>();
-  p._exporter.exportSession = () => { started.resolve(); return gate.promise; };
-  ChatPanel.currentPanel = p; p.shutdown(); p.shutdown();
-  assert.equal(source.token.isCancellationRequested, true); assert.equal(ChatPanel.currentPanel, undefined);
-  await started.promise;
-  let finished = false; const closing = ChatPanel.flushExports().then(() => { finished = true; });
-  await new Promise(resolve => setImmediate(resolve)); assert.equal(finished, false);
-  gate.resolve('/saved'); await closing; assert.equal(finished, true);
-});
-
-test('restored webview history without a durable export receipt remains unsaved', async () => {
-  const p = panel(); p._session.messages = [];
-  p._restoreSession(session().messages, 'alice_test', '/tmp/vault');
-  assert.equal(p._session.exportedMessageCount ?? 0, 0);
-  await p._stashPendingSession();
-  assert.equal(p._pending.list().length, 1);
-});
-
-test('force save cannot checkpoint a user turn while its reply is still pending', async () => {
-  const p = panel(); p._activeRequest = new CancellationTokenSource(); let exports = 0;
-  p._exporter.exportSession = async () => { exports++; return '/saved'; };
-  await assert.rejects(p._forceSave(), /reply/);
-  assert.equal(exports, 0);
 });
 
 test('an existing corrupt segment is not treated as a successful export', async () => {

@@ -48,6 +48,14 @@
         "icon": "$(comment-discussion)"
       },
       {
+        "command": "contextSync.selectRepo",
+        "title": "ContextSync: Select Repository"
+      },
+      {
+        "command": "contextSync.decisionHistory",
+        "title": "ContextSync: Decision History"
+      },
+      {
         "command": "contextSync.syncNow",
         "title": "ContextSync: Sync Now",
         "icon": "$(sync)"
@@ -79,8 +87,41 @@
       "properties": {
         "contextSync.syncFolder": {
           "type": "string",
-          "description": "Absolute path to your OneDrive/Obsidian vault folder",
+          "description": "Absolute path to your legacy OneDrive/Obsidian vault. Used when no repo or shared vault entries are configured.",
+          "scope": "machine",
           "default": ""
+        },
+        "contextSync.repoVaults": {
+          "type": "array",
+          "scope": "machine",
+          "description": "Map repositories to local vault folders. Use the Git origin host and path as repoId, for example github.com/team/repo.",
+          "default": [],
+          "items": {
+            "type": "object",
+            "required": ["id", "repoId", "folderPath"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+              "repoId": { "type": "string" },
+              "folderPath": { "type": "string" }
+            }
+          }
+        },
+        "contextSync.sharedVaults": {
+          "type": "array",
+          "scope": "machine",
+          "description": "Shared collections are searched only when explicitly enabled.",
+          "default": [],
+          "items": {
+            "type": "object",
+            "required": ["id", "folderPath", "enabled"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+              "folderPath": { "type": "string" },
+              "enabled": { "type": "boolean", "default": false }
+            }
+          }
         },
         "contextSync.username": {
           "type": "string",
@@ -156,8 +197,10 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "test": "npm run compile && node scripts/test.cjs",
+    "smoke:vsix": "node scripts/smoke-vsix.cjs",
+    "evaluate:retrieval": "npm run compile && node scripts/evaluate-retrieval.cjs",
     "benchmark:retrieval": "npm run compile && node scripts/benchmark-retrieval.cjs",
-    "package": "vsce package"
+    "package": "vsce package --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^20.19.41",

@@ -267,7 +267,37 @@
     }
 
     .empty-note { font-style: italic; }
-  </style>
+
+    #draft-review {
+      max-height: 55vh;
+      overflow: auto;
+      padding: 12px 16px;
+      border-top: 1px solid var(--vscode-panel-border);
+    }
+
+    #draft-review h2 { font-size: 1em; margin: 0 0 6px; }
+    #draft-destination { overflow-wrap: anywhere; margin: 0 0 8px; }
+    #draft-markdown {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: 120px;
+      resize: vertical;
+      background: var(--vscode-input-background);
+      color: var(--vscode-input-foreground);
+      border: 1px solid var(--vscode-input-border);
+      font: var(--vscode-editor-font-size) var(--vscode-editor-font-family);
+    }
+
+    #provider-notice {
+      margin: 6px 0 0;
+      color: var(--vscode-descriptionForeground);
+      font-size: 0.9em;
+    }
+
+    #scope-label { padding: 0 16px; color: var(--vscode-descriptionForeground); }
+
+    #draft-actions { display: flex; gap: 6px; margin-top: 6px; }
+</style>
 </head>
 <body>
 
@@ -284,6 +314,7 @@
         <span id="sync-dot"></span>
         <span id="sync-label">Starting…</span>
         <div id="context-tooltip">
+          <ul id="vault-health-list"></ul>
           <strong>Loaded context files</strong>
           <ul id="context-file-list"></ul>
         </div>
@@ -291,13 +322,25 @@
     </div>
   </div>
 
+  <div id="scope-label" aria-live="polite"></div>
   <div id="messages">
     <div class="message assistant">
-      <div class="bubble">Hello! I'm ContextSync — your team's shared AI assistant. Ask me anything. Useful conversations will automatically sync to your team's context graph.</div>
+      <div class="bubble">Ask a question or create a decision draft to review and publish to your team vault.</div>
     </div>
   </div>
 
   <div id="typing">AI is thinking…</div>
+
+  <section id="draft-review" aria-labelledby="draft-title" hidden>
+    <h2 id="draft-title">Review decision draft</h2>
+    <p id="draft-destination"></p>
+    <label for="draft-markdown">Markdown to publish</label>
+    <textarea id="draft-markdown" spellcheck="false" rows="8"></textarea>
+    <div id="draft-actions">
+      <button class="icon-btn" id="publish-draft-btn">Publish</button>
+      <button class="icon-btn" id="discard-draft-btn">Discard</button>
+    </div>
+  </section>
 
   <div id="input-bar">
     <div id="input-row">
@@ -306,9 +349,12 @@
     </div>
     <div id="action-row">
       <button class="icon-btn" id="privacy-btn" title="Toggle privacy mode — your messages won't be saved or shared">🔒 Privacy Off</button>
-      <button class="icon-btn" id="force-save-btn" title="Force save this conversation, bypassing the quality gate">💾 Force Save</button>
+      <button class="icon-btn" id="decision-history-btn" title="Browse current, superseded, and unresolved decisions">Decision History</button>
+      <button class="icon-btn" id="create-draft-btn" title="Ask the selected model for a decision draft from recent chat">Create Draft</button>
       <button class="icon-btn" id="new-session-btn" title="Start a fresh chat session">＋ New Session</button>
     </div>
+    <p id="decision-issues" role="status" hidden></p>
+    <p id="provider-notice">Chat and draft generation send content to the selected model provider. Privacy mode keeps chat out of local history and sharing.</p>
   </div>
 
   <script nonce="{{NONCE}}">    const vscode = acquireVsCodeApi();
@@ -323,22 +369,30 @@
     const fileList = document.getElementById('context-file-list');
     const configWarning = document.getElementById('config-warning');
     const newSessionBtn = document.getElementById('new-session-btn');
-    const forceSaveBtn = document.getElementById('force-save-btn');
+    const createDraftBtn = document.getElementById('create-draft-btn');
+    const publishDraftBtn = document.getElementById('publish-draft-btn');
+    const discardDraftBtn = document.getElementById('discard-draft-btn');
+    const draftReview = document.getElementById('draft-review');
+    const draftDestination = document.getElementById('draft-destination');
+    const draftMarkdown = document.getElementById('draft-markdown');
     const privacyBtn = document.getElementById('privacy-btn');
     const modelSelect = document.getElementById('model-select');
     let privacyEnabled = false;
     let availableModels = [];
 
-    // restore messages persisted across window reloads
-    try {
-      const savedState = vscode.getState();
-      if (savedState && Array.isArray(savedState.messages) && savedState.messages.length) {
-        savedState.messages.forEach(renderMessage);
-        vscode.postMessage({ type: 'restoreSession', messages: savedState.messages, sessionId: savedState.sessionId, destination: savedState.destination });
-      }
-    } catch (e) {
-      // corrupted state must never block the panel from booting
-      vscode.setState({ messages: [] });
+    let activeDraftId;
+    let draftBusy = false;
+    let chatBusy = false;
+    const savedState = vscode.getState() || {};
+
+    function updateActions() {
+      createDraftBtn.disabled = privacyEnabled || draftBusy || chatBusy || Boolean(activeDraftId);
+      createDraftBtn.textContent = draftBusy && !activeDraftId ? 'Creating draft…' : 'Create Draft';
+      sendBtn.disabled = chatBusy || draftBusy;
+      inputEl.disabled = chatBusy || draftBusy;
+      publishDraftBtn.disabled = draftBusy || !activeDraftId;
+      discardDraftBtn.disabled = draftBusy || !activeDraftId;
+      draftMarkdown.readOnly = draftBusy;
     }
 
     const MAX_PERSISTED_MESSAGES = 50;
@@ -356,7 +410,7 @@
 
     function clearSavedMessages() {
       const s = vscode.getState() || {};
-      vscode.setState({ sessionId: s.sessionId, destination: s.destination, selectedModel: s.selectedModel, messages: [] });
+      vscode.setState({ sessionId: s.sessionId, scope: s.scope, selectedModel: s.selectedModel, messages: [] });
     }
 
     function escapeHtml(str) {
@@ -366,6 +420,8 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
     }
+
+    document.getElementById('decision-history-btn').addEventListener('click', () => vscode.postMessage({ type: 'openDecisionHistory' }));
 
     document.getElementById('refresh-models-btn').addEventListener('click', () => vscode.postMessage({ type: 'requestModels' }));
 
@@ -412,19 +468,21 @@
       privacyBtn.classList.toggle('active', privacyEnabled);
       if (privacyEnabled) clearSavedMessages();
       vscode.postMessage({ type: 'setPrivacy', enabled: privacyEnabled });
-      appendSystemMessage(privacyEnabled
-        ? '🔓 Privacy mode on — your messages will not be saved or shared.'
-        : '🔒 Privacy mode off — conversations will sync normally.'
-      );
+      updateActions();
     });
 
     newSessionBtn.addEventListener('click', () => {
       vscode.postMessage({ type: 'newSession' });
     });
 
-    forceSaveBtn.addEventListener('click', () => {
-      vscode.postMessage({ type: 'forceSave' });
+    createDraftBtn.addEventListener('click', () => vscode.postMessage({ type: 'createDraft' }));
+    publishDraftBtn.addEventListener('click', () => {
+      const markdown = draftMarkdown.value;
+      draftBusy = true;
+      updateActions();
+      vscode.postMessage({ type: 'publishDraft', draftId: activeDraftId, markdown });
     });
+    discardDraftBtn.addEventListener('click', () => vscode.postMessage({ type: 'discardDraft', draftId: activeDraftId }));
 
     function sendMessage() {
       const content = inputEl.value.trim();
@@ -453,8 +511,8 @@
 
       if (msg.type === 'setLoading') {
         typingEl.classList.toggle('visible', msg.loading);
-        sendBtn.disabled = msg.loading;
-        inputEl.disabled = msg.loading;
+        chatBusy = msg.loading;
+        updateActions();
       }
 
       if (msg.type === 'modelList') {
@@ -463,14 +521,65 @@
 
       if (msg.type === 'syncStatus') {
         syncLabel.textContent = `${msg.status} · ${msg.fileCount} context file${msg.fileCount !== 1 ? 's' : ''}`;
-        syncDot.className = msg.fileCount > 0 ? 'green' : '';
+        syncDot.className = msg.status === 'Indexed locally' ? 'green' : '';
+        const health = document.getElementById('vault-health-list');
+        health.replaceChildren();
+        for (const vault of msg.vaults ?? []) {
+          const row = document.createElement('li');
+          const time = vault.lastSuccessfulScanAt
+            ? ' · Last scan ' + new Date(vault.lastSuccessfulScanAt).toLocaleString()
+            : ' · No successful scan yet';
+          row.textContent = vault.collectionId + ' · ' +
+            (vault.status === 'ready' ? 'Indexed locally' : 'Vault unavailable') + time;
+          if (vault.message) row.title = vault.message;
+          health.appendChild(row);
+        }
         fileList.innerHTML = msg.fileNames.length
           ? msg.fileNames.map(f => `<li>${escapeHtml(f)}</li>`).join('')
           : '<li class="empty-note">No files loaded yet</li>';
       }
 
-      if (msg.type === 'qualityGateRejected') {
-        appendSystemMessage('💬 Some conversation content was not saved by the quality gate. Keep discussing or use Force Save.');
+      if (msg.type === 'decisionIssues') {
+        const notice = document.getElementById('decision-issues');
+        notice.hidden = !msg.count;
+        notice.textContent = msg.count
+          ? `${msg.count} unresolved note(s) excluded from search. Open Decision History to review them.` : '';
+      }
+
+      if (msg.type === 'scopeLabel') {
+        document.getElementById('scope-label').textContent = msg.label ? 'Active scope · ' + msg.label : 'Select a repository or collection';
+      }
+
+      if (msg.type === 'draftBusy') {
+        draftBusy = msg.busy;
+        updateActions();
+      }
+
+      if (msg.type === 'draftReady') {
+        const { draft } = msg;
+        activeDraftId = draft.draftId;
+        const scope = draft.note.scope.kind === 'repo' ? draft.note.scope.repoId : draft.note.ref.collectionId;
+        const folder = draft.canonicalVaultPath && draft.canonicalVaultPath !== draft.destination.vaultPath
+          ? draft.destination.vaultPath + ' → ' + draft.canonicalVaultPath : draft.destination.vaultPath;
+        draftDestination.textContent = scope + ' · ' + folder + ' · ' + draft.destination.filename;
+        draftMarkdown.value = draft.markdown;
+        draftReview.hidden = false;
+        updateActions();
+        draftMarkdown.focus();
+      }
+
+      if (msg.type === 'draftCleared') {
+        activeDraftId = undefined;
+        draftMarkdown.value = '';
+        draftDestination.textContent = '';
+        draftReview.hidden = true;
+        updateActions();
+      }
+
+      if (msg.type === 'publicationStatus') {
+        if (msg.state.status === 'published') appendSystemMessage('Decision saved locally to the selected vault.');
+        else if (msg.state.status === 'pending') appendSystemMessage('Approved decision queued.');
+        else appendWarningMessage(msg.state.message + ' Use Recover Pending Exports to manage the queued decision.');
       }
 
       if (msg.type === 'sessionReset') {
@@ -482,12 +591,13 @@
       if (msg.type === 'sessionInfo') {
         const s = vscode.getState() || { messages: [] };
         s.sessionId = msg.id;
-        s.destination = msg.destination;
+        s.scope = msg.scope;
         vscode.setState(s);
       }
 
-      if (msg.type === 'inactivityReset') {
-        appendSystemMessage('⏱ ' + msg.message);
+      if (msg.type === 'sessionRestored') {
+        messagesEl.replaceChildren();
+        msg.messages.forEach(renderMessage);
       }
 
       if (msg.type === 'configWarning') {
@@ -517,6 +627,24 @@
       meta.textContent = msg.role === 'user' ? `You · ${time}` : `AI · ${time}`;
       wrapper.appendChild(bubble);
       wrapper.appendChild(meta);
+      if (msg.role === 'assistant' && msg.sources?.length) {
+        const list = document.createElement('ul');
+        list.setAttribute('aria-label', 'Context sent to the model');
+        for (const source of msg.sources) {
+          const row = document.createElement('li');
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'icon-btn';
+          button.textContent = (source.topic || source.filename) + ' · ' +
+            (source.kind === 'legacy' ? 'Legacy summary' : 'Reviewed decision');
+          button.addEventListener('click', () => vscode.postMessage({
+            type: 'openNote', ref: source.ref, filename: source.filename,
+          }));
+          row.appendChild(button);
+          list.appendChild(row);
+        }
+        wrapper.appendChild(list);
+      }
       messagesEl.appendChild(wrapper);
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
@@ -543,7 +671,7 @@
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
-    vscode.postMessage({ type: 'ready' });
+    vscode.postMessage({ type: 'ready', messages: savedState.messages, sessionId: savedState.sessionId, scope: savedState.scope });
   </script>
 </body>
 </html>

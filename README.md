@@ -1,42 +1,8 @@
 # ContextSync
 
-> **Stop re-explaining your code to AI.** Collaborative context sharing for VS Code teams.
-
-ContextSync lets teams share AI conversation context automatically.
-Useful public conversations are saved as immutable structured `.md` segments,
-synced via OneDrive to your team's Obsidian vault, and retrieved when relevant
-to another team member's question.
-
-**Works with GitHub Copilot, Claude (Anthropic API), ChatGPT (OpenAI API), and any VS Code language model provider.**
-
-Why?
-1. **Team Memory:** Enables collaboration across dev teams
-2. **Zero Effort:** Context is saved and shared automatically
-3. **Locally Controlled:** Sync in real time and hide conversations with privacy mode
-4. **Direct Integration:** Use `@contextsync` directly in Copilot chat
+ContextSync helps VS Code teams turn useful AI conversations into reviewed engineering decisions. Draft a note in the Context Sync panel, edit the Markdown, and approve the destination before publishing. A folder sync client such as OneDrive can deliver the note to teammates. The panel and `@contextsync` retrieve relevant notes from the current repo and selected shared collections.
 
 [Install from the VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=ZayaanBhanwadia.context-sync)
-
-| Local Context Generation | Real-time Team Sync |
-| :---: | :---: |
-| ![Extension View](./images/example.png) | ![Obsidian View](./images/example2.png) |
----
-
-## How It Works
-
-```
-You chat in VS Code
-      ↓
-ContextSync saves chat as .md (chat_zayaan_2025-01-15_001.md)
-      ↓
-OneDrive syncs .md to the team vault
-      ↓
-Bob opens VS Code → ContextSync loads Zayaan's .md
-      ↓
-Bob's AI chat has Zayaan's context automatically
-```
-
----
 
 ## Setup
 
@@ -50,8 +16,10 @@ npm run compile
 
 | Setting | Description | Example |
 |---|---|---|
-| `contextSync.syncFolder` | Path to your OneDrive/Obsidian folder | `/Users/zayaan/OneDrive/team-context` |
-| `contextSync.username` | Your display name for file naming | `zayaan` |
+| `contextSync.syncFolder` | Single-vault fallback | `/Users/zayaan/OneDrive/team-context` |
+| `contextSync.repoVaults` | Local vault mappings for repositories | See the example below |
+| `contextSync.sharedVaults` | Explicitly enabled cross-repo collections | See the example below |
+| `contextSync.username` | Your display name for chat and decision notes | `zayaan` |
 | `contextSync.maxContextFiles` | Max relevant context files injected per request | `5` |
 | `contextSync.retrievalMode` | `lexical` (default) or `hybrid` with weighted graph traversal | `"hybrid"` |
 | `contextSync.maxContextBytes` | Shared context block limit in UTF-8 bytes; model token checks remain separate | `4096` |
@@ -60,6 +28,21 @@ npm run compile
 | `contextSync.maxInputTokens` | Conservative input budget for direct API models; lower for smaller models | `12000` |
 | `contextSync.anthropicModels` | Anthropic models shown once a key is stored | `["claude-sonnet-4-5"]` |
 | `contextSync.openaiModels` | OpenAI models shown once a key is stored | `["gpt-4o"]` |
+
+Configure vaults in **User Settings** on each machine. Folder permissions govern who can access the files. The extension filters which vaults it reads for each repo.
+
+```json
+{
+  "contextSync.repoVaults": [
+    {"id": "storefront", "repoId": "github.com/acme/storefront", "folderPath": "/Users/alice/OneDrive/storefront"}
+  ],
+  "contextSync.sharedVaults": [
+    {"id": "engineering", "folderPath": "/Users/alice/OneDrive/engineering", "enabled": true}
+  ]
+}
+```
+
+The repo ID comes from the Git origin in `host/owner/repo` form. Use **ContextSync: Select Repository** if Context Sync cannot infer the repo from the current editor or workspace. An existing user-level `syncFolder` is used when both collection lists are empty.
 
 ### 3. Choose your AI provider
 
@@ -84,24 +67,31 @@ requires Copilot since it runs inside Copilot Chat).
 
 ---
 
-Privacy changes start a fresh session and cancel in-flight replies, preventing
-private history from influencing later public exports. Private content is not
-persisted. Public pending exports are stored per workspace with their original
-vault destination. Run **ContextSync: Recover Pending Exports** to retry after a
-failure or restart. Legacy recovery asks you to choose the original vault because
-older versions did not record its location.
+### 5. Review and publish a decision
 
-ContextSync runs in the local UI extension host, including with remote workspaces,
-so `syncFolder` refers to the local machine's OneDrive/Obsidian folder. Browser-only
-VS Code without a local Node extension host is not supported.
+In the panel, select **Create Draft** after a conversation and choose a destination if multiple vaults are available. Drafting sends recent conversation text to the selected model. Review the note and destination, edit the Markdown if needed, then select **Publish**. The extension queues the exact approved text and writes it to the vault. One unpublished draft is kept in the open panel until you discard it, close the panel, or change sessions. A local save confirms the file was written on your machine. Check the receiving machine to confirm delivery.
 
-VS Code model requests use the selected model's token counter. Direct API requests
-use a conservative UTF-8 byte budget, not an exact provider tokenizer. Older turns
-are dropped as complete exchanges; an oversized current message produces an error.
-Background exports only use VS Code models with existing consent. The **↻ Models**
-button explicitly refreshes model discovery after a panel is restored.
+**Privacy mode** starts a fresh session and cancels in-flight work. Private chat is excluded from local history and draft generation. Chat still calls the selected model provider, and relevant notes from eligible vaults can be included in that request.
 
----
+Use **ContextSync: Recover Pending Exports** to retry or discard an approved queued publication. Retries keep the approved text and verify the original vault directory identity. If a directory was replaced or a job uses an older identity format, select **Review destination** to preview the queued text and explicitly approve the current vault. Successful receipts retain the note ID, destination, hash, and timestamps. A workspace keeps independent job records in VS Code’s local workspace storage. Older records are imported on upgrade. Windows sharing the same local workspace storage coordinate writes for the same job and refresh legacy records before changing them. The vault filesystem must support same-directory hard links for atomic publication. Legacy pending conversations can be reviewed or discarded. A conversation without a complete exchange can be discarded directly. If a recovery entry has no recorded destination, choose the original vault. Add that vault to your configured collections if it is missing.
+
+Vault paths refer to the machine running the local extension host. The extension uses the selected VS Code model's token counter when available and a conservative UTF-8 budget for direct API requests. The **↻ Models** button refreshes model discovery.
+
+## Check vault sync
+
+The panel's vault status lists the last successful local scan for each eligible collection. **Saved locally** confirms an approved note reached its destination. **Indexed locally** confirms Context Sync scanned that collection. **Vault unavailable** indicates the folder could not be reached or indexed and is excluded from retrieval.
+
+Context Sync checks folder availability about every 30 seconds and rebuilds an index when it detects that a vault has returned. Use **ContextSync: Sync Now** to reconcile missed file changes immediately. Unreadable sync placeholders stay out of search until their Markdown becomes readable. Confirm delivery at the receiver when testing shared-folder sync.
+
+## Replace or withdraw a decision
+
+Open **ContextSync: Decision History** from the panel or Command Palette to browse current, superseded, and unresolved notes. Reviewers can open the vault note and follow available repository file or pull request references.
+
+To replace a decision, create a fresh draft for the same collection. Add its predecessor to the draft frontmatter, for example `supersedes: {"collectionId":"storefront","noteId":"deployment-v1"}`, and publish. The original stays in history and the replacement becomes searchable. If the original has yet to sync, the replacement waits in history. Competing replacements are excluded along with the disputed decision until a vault maintainer resolves the conflict.
+
+To withdraw a decision, remove its Markdown file from the shared vault or move it outside the indexed folder. Withdrawing a replacement can bring its predecessor back into search. To retire the entire decision, move all revisions outside the indexed folder. Run **Sync Now** on a receiving machine to verify the updated index after the folder syncs.
+
+Both chat surfaces attach clickable vault notes for the context that survived the model input budget. The panel labels reviewed decisions and legacy summaries. When the indexed decision set changes, older replies stay visible in chat and their content stays out of new model requests.
 
 ## Context retrieval
 
@@ -120,9 +110,7 @@ Enable hybrid retrieval in Settings:
 
 Hybrid mode combines lexical ranking with multi-source Dijkstra shortest-path
 search over explicit `[[wikilinks]]`. Links work in both directions, including
-backlinks. Only notes already loaded from the flat sync folder are eligible;
-links never open files or URLs. Headings and aliases such as
-`[[chat_alice.md#Decision|Read more]]` resolve to the cached note.
+backlinks. Links resolve within eligible collections. Reviewed notes can link by collection and note ID, such as `[[engineering:release-policy]]`. Legacy filename links can include headings or aliases and resolve when the target is unambiguous in scope.
 
 Each link costs `2 - Jaccard(tagsA, tagsB)`, so strongly overlapping tags cost
 less, with costs between 1 and 2. Up to three lexical seeds receive query-edge
@@ -166,34 +154,13 @@ counterexample. These are diagnostic fixtures, not a representative answer-quali
 study or evidence for a token-reduction percentage. Benchmark reports remain
 local build artifacts. See [benchmark methodology](docs/retrieval-benchmarks.md).
 
+Run `npm run evaluate:retrieval -- --output=out/retrieval-evaluation.json` to compare the control, lexical, and hybrid modes on repository-derived questions. The [evaluation guide](docs/retrieval-evaluation.md) covers held-out results, optional local model runs, and answer grading.
+
 ---
 
 ## File Format
 
-A session produces content-addressed Markdown segments (`chat_<session>_<hash>.md`).
-Later exports preserve earlier segments, and retries reuse existing segments.
-Existing files from older versions remain readable. Example segment:
-
-```md
----
-id: zayaan-01-15_1736934720000
-author: zayaan
-topic: "How should we structure the auth middleware"
-tags: [auth, backend, typescript]
-created: 2025-01-15T10:32:00Z
-updated: 2025-01-15T10:45:00Z
----
-
-## Summary
-Decided to use JWT with 15-minute expiry and refresh token rotation...
-
-## Key Decisions
-- JWT with 15min expiry + refresh token rotation
-- Auth middleware lives in /packages/auth
-
-## Context Links
-- [[chat_bob_2025-01-14_003]]
-```
+Approved decisions use a versioned Markdown format with stable note IDs within each collection. Existing exports without a schema version are still readable. See the [decision note format](docs/decision-note-contracts.md) for examples and source references.
 
 ---
 
@@ -216,7 +183,7 @@ src/
 │   ├── ModelRouter.ts    # Routes to Copilot / Anthropic / OpenAI
 │   └── directClients.ts  # Direct Anthropic + OpenAI API clients
 ├── markdown/
-│   └── MarkdownExporter.ts  # Exports sessions to structured .md
+│   └── MarkdownExporter.ts  # Generates decision drafts
 ├── test/
 │   ├── contextGraph.test.ts     # Heap, shortest paths, graph bounds
 │   ├── hybridRetrieval.test.ts  # Retrieval integration and byte budgets
@@ -226,6 +193,10 @@ src/
 ```
 
 ---
+
+## Packaged verification
+
+See the [desktop smoke check and two-squad pilot runbook](docs/part-6-pilot.md).
 
 ## Contributing
 

@@ -7,7 +7,7 @@ tsconfig.json
 #build output
 *.tsbuildinfo
 out/test/
-out/*benchmark*.json
+out/**/*.json
 
 # ci
 .github/

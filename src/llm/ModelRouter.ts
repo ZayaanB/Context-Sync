@@ -19,6 +19,7 @@ export interface CompleteOptions {
   background?: boolean;
   maxTokens?: number;
   token?: vscode.CancellationToken;
+  beforeSend?: (fitted: readonly ChatTurn[]) => Promise<void>;
 }
 
 // list every vscode lm model plus direct api models when a key is stored
@@ -74,6 +75,7 @@ export async function completeWithModel(
     if (!apiKey) {
       throw new Error('No Anthropic API key stored. Run "ContextSync: Set Anthropic API Key".');
     }
+    await opts.beforeSend?.(turns);
     return completeAnthropic(apiKey, modelId.slice(ANTHROPIC_PREFIX.length), turns, maxTokens, opts.token);
   }
 
@@ -82,6 +84,7 @@ export async function completeWithModel(
     if (!apiKey) {
       throw new Error('No OpenAI API key stored. Run "ContextSync: Set OpenAI API Key".');
     }
+    await opts.beforeSend?.(turns);
     return completeOpenAI(apiKey, modelId.slice(OPENAI_PREFIX.length), turns, maxTokens, opts.token);
   }
 
@@ -111,6 +114,8 @@ async function completeVsCodeLm(
       : vscode.LanguageModelChatMessage.Assistant(t.content)
   );
 
+  await opts.beforeSend?.(turns);
+  if (opts.token?.isCancellationRequested) throw new vscode.CancellationError();
   let response;
   try {
     response = await models[0].sendRequest(
