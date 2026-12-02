@@ -166,6 +166,8 @@ Approved decisions use a versioned Markdown format with stable note IDs within e
 
 ## Project Structure
 
+See the [architecture overview](docs/architecture.md) for the publishing and retrieval paths.
+
 ```
 src/
 ├── extension.ts          # Entry point, registers commands
